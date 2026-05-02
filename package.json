@@ -1,0 +1,20 @@
+{
+  "name": "strategic-world-modeling",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@10.33.2",
+  "scripts": {
+    "dev": "concurrently -n api,web -c blue,green \"pnpm dev:api\" \"pnpm dev:web\"",
+    "dev:api": "cd apps/api && ../../.venv312/bin/uvicorn swm_api.main:app --reload --port 8787",
+    "dev:web": "pnpm --dir apps/web dev --host 0.0.0.0 --port 5173",
+    "setup": "python3.12 -m venv .venv312 && ./.venv312/bin/pip install -r apps/api/requirements.txt && pnpm install",
+    "test": "pnpm test:web && pnpm test:api",
+    "test:web": "pnpm --dir apps/web test --run",
+    "test:api": "cd apps/api && ../../.venv312/bin/python -m pytest",
+    "typecheck": "pnpm --dir apps/web typecheck",
+    "build": "pnpm --dir apps/web build"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.1"
+  }
+}

@@ -1,0 +1,25 @@
+node_modules/
+dist/
+build/
+.vite/
+.venv/
+.venv312/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.pyc
+*.sqlite3
+*.sqlite3-*
+data/artifacts/
+apps/web/coverage/
+apps/web/.vite/
+apps/web/dist/
+apps/web/node_modules/
+.env
+.env.*
+!.env.example
+
+# Local reference checkouts. Keep these on disk for analysis, but do not
+# vendor nested git repositories into this repo.
+ref/

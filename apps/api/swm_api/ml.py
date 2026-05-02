@@ -1,0 +1,295 @@
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .db import ARTIFACT_DIR
+
+
+def _import_torch():
+    try:
+        import torch
+        import torch.nn as nn
+        import torch.nn.functional as F
+        return torch, nn, F
+    except Exception as exc:  # pragma: no cover
+        raise RuntimeError("PyTorch is required for training and rollout. Run `pnpm setup`.") from exc
+
+
+def choose_device(requested: str = "auto") -> str:
+    torch, _, _ = _import_torch()
+    if requested != "auto":
+        return requested
+    if torch.cuda.is_available():
+        return "cuda"
+    if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
+def numeric_value(value: Any) -> float:
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, list) and value:
+        return float(value[0])
+    if isinstance(value, str):
+        return (sum(ord(c) for c in value) % 1000) / 1000.0
+    return 0.0
+
+
+def frames_to_canvas(artifact: dict[str, Any], examples: list[dict[str, Any]], device: str):
+    torch, _, _ = _import_torch()
+    fields = artifact["field_registry"]
+    field_index = {f["path"]: f for f in fields}
+    t_steps = artifact["time_steps"]
+    d_model = artifact["d_model"]
+    n_positions = max(int(artifact["num_positions"]), 1)
+    spatial_volume = max(1, n_positions // max(1, t_steps))
+    samples = []
+    masks = []
+    if not examples:
+        raise ValueError("Training requires at least one sparse dynamics example")
+    for ex in examples:
+        x = torch.zeros(n_positions, d_model, device=device)
+        m = torch.zeros(n_positions, device=device)
+        for frame in ex.get("observed_frames", []):
+            t = min(max(int(frame.get("t", 0)), 0), t_steps - 1)
+            for val in frame.get("values", []):
+                meta = field_index.get(val.get("field_path"))
+                if meta is None:
+                    continue
+                scalar = numeric_value(val.get("value"))
+                for idx in meta.get("indices", []):
+                    if 0 <= idx < n_positions and idx // spatial_volume == t:
+                        x[idx, :] = scalar
+                        m[idx] = 1.0
+        if m.sum().item() <= 0:
+            raise ValueError(f"Example {ex.get('id', '<unknown>')} has no values bound to compiled fields")
+        samples.append(x)
+        masks.append(m)
+    return torch.stack(samples), torch.stack(masks)
+
+
+def build_model(n_positions: int, d_model: int):
+    torch, nn, _ = _import_torch()
+
+    class TinyCanvasDenoiser(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.time = nn.Sequential(nn.Linear(1, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
+            enc = nn.TransformerEncoderLayer(
+                d_model=d_model,
+                nhead=max(1, min(4, d_model // 8)),
+                dim_feedforward=d_model * 4,
+                dropout=0.05,
+                batch_first=True,
+                activation="gelu",
+            )
+            self.net = nn.TransformerEncoder(enc, num_layers=2)
+            self.out = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, d_model))
+
+        def forward(self, x, t):
+            emb = self.time(t.float().view(-1, 1) / 1000.0).unsqueeze(1)
+            return self.out(self.net(x + emb))
+
+    return TinyCanvasDenoiser()
+
+
+def train_diffusion(
+    *,
+    job_id: str,
+    artifact: dict[str, Any],
+    examples: list[dict[str, Any]],
+    epochs: int,
+    learning_rate: float,
+    diffusion_steps: int,
+    device: str,
+    emit,
+) -> dict[str, Any]:
+    torch, _, F = _import_torch()
+    device = choose_device(device)
+    x_clean, presence = frames_to_canvas(artifact, examples, device)
+    n_positions = x_clean.shape[1]
+    d_model = x_clean.shape[2]
+    model = build_model(n_positions, d_model).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-4)
+    alphas = torch.linspace(0.999, 0.02, diffusion_steps, device=device).cumprod(0)
+    output_mask = presence.clamp(0, 1)
+    if output_mask.sum() == 0:
+        output_mask[:] = 1.0
+
+    losses: list[float] = []
+    for epoch in range(epochs):
+        model.train()
+        t = torch.randint(0, diffusion_steps, (x_clean.shape[0],), device=device)
+        noise = torch.randn_like(x_clean)
+        a = alphas[t].view(-1, 1, 1)
+        x_noisy = a.sqrt() * x_clean + (1 - a).sqrt() * noise
+        pred = model(x_noisy, t)
+        per_pos = F.mse_loss(pred, noise, reduction="none").mean(-1)
+        loss = (per_pos * output_mask).sum() / output_mask.sum().clamp_min(1)
+        opt.zero_grad()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        losses.append(float(loss.detach().cpu()))
+        emit({"kind": "metric", "epoch": epoch + 1, "epochs": epochs, "loss": losses[-1], "device": device})
+
+    ckpt_dir = ARTIFACT_DIR / "checkpoints" / job_id
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    path = ckpt_dir / "model.pt"
+    torch.save(
+        {
+            "state_dict": model.state_dict(),
+            "artifact": artifact,
+            "d_model": d_model,
+            "n_positions": n_positions,
+            "diffusion_steps": diffusion_steps,
+            "losses": losses,
+        },
+        path,
+    )
+    return {"checkpoint_path": str(path), "loss": losses[-1] if losses else None, "device": device, "losses": losses}
+
+
+def load_checkpoint(checkpoint_path: str, device: str):
+    torch, _, _ = _import_torch()
+    device = choose_device(device)
+    ckpt = torch.load(checkpoint_path, map_location=device)
+    model = build_model(ckpt["n_positions"], ckpt["d_model"]).to(device)
+    model.load_state_dict(ckpt["state_dict"])
+    model.eval()
+    return model, ckpt, device
+
+
+def rollout(
+    *,
+    artifact: dict[str, Any],
+    checkpoint_path: str | None,
+    source_frames: list[dict[str, Any]],
+    horizon: int,
+    sample_count: int,
+    top_k: int,
+    device: str = "auto",
+) -> dict[str, Any]:
+    torch, _, _ = _import_torch()
+    device = choose_device(device)
+    fields = [f for f in artifact["field_registry"] if f.get("kind") != "coarse"]
+    field_paths = [f["path"] for f in fields]
+    t_steps = min(horizon, artifact["time_steps"])
+    examples = [{"observed_frames": source_frames}]
+    cond, mask = frames_to_canvas(artifact | {"time_steps": t_steps}, examples, device)
+    cond = cond[0]
+    mask = mask[0].unsqueeze(-1)
+
+    if checkpoint_path:
+        model, ckpt, device = load_checkpoint(checkpoint_path, device)
+    else:
+        model = build_model(cond.shape[0], artifact["d_model"]).to(device).eval()
+
+    samples = []
+    with torch.no_grad():
+        for _ in range(sample_count):
+            x = torch.randn_like(cond)
+            x = x * (1 - mask) + cond * mask
+            for step in reversed(range(12)):
+                pred = model(x.unsqueeze(0), torch.tensor([step], device=device)).squeeze(0)
+                x = x - 0.08 * pred
+                x = x * (1 - mask) + cond * mask
+            samples.append(x.detach().cpu().numpy())
+
+    decoded = [_decode_sample(s, t_steps, fields, artifact["d_model"]) for s in samples]
+    branches = _cluster_rollouts(decoded, top_k)
+    tendencies = _tendencies(decoded, field_paths)
+    gradients = _entity_gradients(decoded, fields)
+    return {
+        "frames": decoded[0] if decoded else [],
+        "branches": branches,
+        "tendencies": tendencies,
+        "gradients": gradients,
+        "stats": {
+            "sample_count": sample_count,
+            "field_count": len(field_paths),
+            "device": device,
+        },
+    }
+
+
+def _decode_sample(sample: np.ndarray, t_steps: int, fields: list[dict[str, Any]], d_model: int) -> list[dict[str, Any]]:
+    frames = []
+    spatial_volume = max(1, sample.shape[0] // max(1, t_steps))
+    for t in range(t_steps):
+        values = []
+        for meta in fields:
+            idxs = [i for i in meta.get("indices", []) if 0 <= i < sample.shape[0] and i // spatial_volume == t]
+            if not idxs:
+                continue
+            values.append({"field_path": meta["path"], "value": float(sample[idxs].mean()), "confidence": 0.6})
+        frames.append({"t": t, "values": values})
+    return frames
+
+
+def _cluster_rollouts(decoded: list[list[dict[str, Any]]], top_k: int) -> list[dict[str, Any]]:
+    if not decoded:
+        return []
+    scores = []
+    for idx, frames in enumerate(decoded):
+        terminal = frames[-1]["values"] if frames else []
+        score = float(sum(v["value"] for v in terminal[:8]))
+        scores.append((idx, score))
+    scores.sort(key=lambda x: x[1])
+    buckets = np.array_split(scores, min(top_k, len(scores)))
+    branches = []
+    for i, bucket in enumerate(buckets):
+        if len(bucket) == 0:
+            continue
+        ids = [int(x[0]) for x in bucket]
+        rep = ids[len(ids) // 2]
+        branches.append({
+            "id": f"branch_{i+1}",
+            "label": f"Rollout cluster {i+1}",
+            "probability": len(ids) / len(decoded),
+            "sample_ids": ids,
+            "representative_frames": decoded[rep],
+            "score": float(np.mean([x[1] for x in bucket])),
+        })
+    return branches
+
+
+def _tendencies(decoded: list[list[dict[str, Any]]], field_paths: list[str]) -> list[dict[str, Any]]:
+    if not decoded or len(decoded[0]) < 2:
+        return []
+    out = []
+    for path in field_paths:
+        vals = []
+        for frames in decoded:
+            a = next((v["value"] for v in frames[0]["values"] if v["field_path"] == path), 0)
+            b = next((v["value"] for v in frames[min(1, len(frames)-1)]["values"] if v["field_path"] == path), 0)
+            vals.append(b - a)
+        out.append({"field_path": path, "drift": float(np.mean(vals)), "uncertainty": float(np.std(vals))})
+    return sorted(out, key=lambda x: abs(x["drift"]), reverse=True)[:24]
+
+
+def _entity_gradients(decoded: list[list[dict[str, Any]]], fields: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    entities = sorted({f["entity_id"] for f in fields})
+    if len(entities) < 2:
+        return []
+    by_ent = {e: [f["path"] for f in fields if f["entity_id"] == e] for e in entities}
+    results = []
+    for a in entities:
+        for b in entities:
+            if a == b:
+                continue
+            strength = 0.0
+            for frames in decoded[:8]:
+                start = {v["field_path"]: v["value"] for v in frames[0]["values"]}
+                end = {v["field_path"]: v["value"] for v in frames[-1]["values"]}
+                av = np.mean([start.get(p, 0.0) for p in by_ent[a]])
+                bv = np.mean([end.get(p, 0.0) for p in by_ent[b]])
+                strength += abs(av * bv)
+            results.append({"source": a, "target": b, "strength": float(strength / max(1, min(8, len(decoded)))), "sign": "mixed"})
+    return sorted(results, key=lambda x: x["strength"], reverse=True)[:32]
