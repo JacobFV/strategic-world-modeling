@@ -188,17 +188,25 @@ def rollout(
 
     if checkpoint_path:
         model, ckpt, device = load_checkpoint(checkpoint_path, device)
+        diffusion_steps = int(ckpt.get("diffusion_steps", 40))
     else:
         model = build_model(cond.shape[0], artifact["d_model"]).to(device).eval()
+        diffusion_steps = 40
 
+    alphas = torch.linspace(0.999, 0.02, diffusion_steps, device=device).cumprod(0)
     samples = []
     with torch.no_grad():
         for _ in range(sample_count):
             x = torch.randn_like(cond)
             x = x * (1 - mask) + cond * mask
-            for step in reversed(range(12)):
-                pred = model(x.unsqueeze(0), torch.tensor([step], device=device)).squeeze(0)
-                x = x - 0.08 * pred
+            for step in reversed(range(diffusion_steps)):
+                t = torch.tensor([step], device=device)
+                pred_noise = model(x.unsqueeze(0), t).squeeze(0)
+                a = alphas[step]
+                a_prev = alphas[step - 1] if step > 0 else torch.tensor(1.0, device=device)
+                x0 = (x - (1 - a).sqrt() * pred_noise) / a.sqrt().clamp_min(1e-6)
+                noise = torch.randn_like(x) if step > 0 else torch.zeros_like(x)
+                x = a_prev.sqrt() * x0 + (1 - a_prev).sqrt() * noise
                 x = x * (1 - mask) + cond * mask
             samples.append(x.detach().cpu().numpy())
 
@@ -234,29 +242,61 @@ def _decode_sample(sample: np.ndarray, t_steps: int, fields: list[dict[str, Any]
 
 
 def _cluster_rollouts(decoded: list[list[dict[str, Any]]], top_k: int) -> list[dict[str, Any]]:
+    """k-means cluster rollouts on their terminal field-value vectors.
+
+    Uses a deterministic furthest-first init + Lloyd iterations on terminal
+    state. Each cluster reports probability mass, score (mean cluster norm),
+    and the medoid sample as its representative trajectory.
+    """
     if not decoded:
         return []
-    scores = []
-    for idx, frames in enumerate(decoded):
-        terminal = frames[-1]["values"] if frames else []
-        score = float(sum(v["value"] for v in terminal[:8]))
-        scores.append((idx, score))
-    scores.sort(key=lambda x: x[1])
-    buckets = np.array_split(scores, min(top_k, len(scores)))
-    branches = []
-    for i, bucket in enumerate(buckets):
-        if len(bucket) == 0:
+    paths: list[str] = sorted({v["field_path"] for f in decoded for v in (f[-1]["values"] if f else [])})
+    if not paths:
+        return []
+    terminal_vecs = np.zeros((len(decoded), len(paths)), dtype=float)
+    for i, frames in enumerate(decoded):
+        if not frames:
             continue
-        ids = [int(x[0]) for x in bucket]
-        rep = ids[len(ids) // 2]
+        m = {v["field_path"]: float(v["value"]) for v in frames[-1]["values"]}
+        terminal_vecs[i] = [m.get(p, 0.0) for p in paths]
+    k = max(1, min(top_k, len(decoded)))
+
+    # furthest-first initialization for stability
+    rng = np.random.default_rng(seed=0)
+    centers = [int(rng.integers(0, len(decoded)))]
+    while len(centers) < k:
+        d = np.min(np.linalg.norm(terminal_vecs[:, None, :] - terminal_vecs[centers, :], axis=-1), axis=1)
+        centers.append(int(np.argmax(d)))
+    centroids = terminal_vecs[centers].copy()
+
+    for _ in range(8):
+        dists = np.linalg.norm(terminal_vecs[:, None, :] - centroids[None, :, :], axis=-1)
+        assign = np.argmin(dists, axis=1)
+        new_centroids = np.stack([
+            terminal_vecs[assign == c].mean(axis=0) if np.any(assign == c) else centroids[c]
+            for c in range(k)
+        ])
+        if np.allclose(new_centroids, centroids, atol=1e-6):
+            break
+        centroids = new_centroids
+
+    branches: list[dict[str, Any]] = []
+    for c in range(k):
+        members = np.where(assign == c)[0]
+        if members.size == 0:
+            continue
+        member_vecs = terminal_vecs[members]
+        within = np.linalg.norm(member_vecs - centroids[c], axis=1)
+        medoid = int(members[int(np.argmin(within))])
         branches.append({
-            "id": f"branch_{i+1}",
-            "label": f"Rollout cluster {i+1}",
-            "probability": len(ids) / len(decoded),
-            "sample_ids": ids,
-            "representative_frames": decoded[rep],
-            "score": float(np.mean([x[1] for x in bucket])),
+            "id": f"branch_{c+1}",
+            "label": f"Rollout cluster {c+1}",
+            "probability": float(members.size / len(decoded)),
+            "sample_ids": members.tolist(),
+            "representative_frames": decoded[medoid],
+            "score": float(np.linalg.norm(centroids[c])),
         })
+    branches.sort(key=lambda b: b["probability"], reverse=True)
     return branches
 
 
@@ -275,21 +315,53 @@ def _tendencies(decoded: list[list[dict[str, Any]]], field_paths: list[str]) -> 
 
 
 def _entity_gradients(decoded: list[list[dict[str, Any]]], fields: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Cross-sample correlation between source-entity initial state and
+    target-entity terminal state, used as a finite-sample sensitivity proxy.
+    Sign comes from the correlation; strength is its absolute value.
+    """
     entities = sorted({f["entity_id"] for f in fields})
-    if len(entities) < 2:
+    if len(entities) < 2 or len(decoded) < 3:
         return []
     by_ent = {e: [f["path"] for f in fields if f["entity_id"] == e] for e in entities}
-    results = []
-    for a in entities:
-        for b in entities:
-            if a == b:
+
+    n = len(decoded)
+    init_means: dict[str, np.ndarray] = {}
+    term_means: dict[str, np.ndarray] = {}
+    for e in entities:
+        paths = by_ent[e]
+        if not paths:
+            continue
+        ai = np.zeros(n)
+        bi = np.zeros(n)
+        for s, frames in enumerate(decoded):
+            if not frames:
                 continue
-            strength = 0.0
-            for frames in decoded[:8]:
-                start = {v["field_path"]: v["value"] for v in frames[0]["values"]}
-                end = {v["field_path"]: v["value"] for v in frames[-1]["values"]}
-                av = np.mean([start.get(p, 0.0) for p in by_ent[a]])
-                bv = np.mean([end.get(p, 0.0) for p in by_ent[b]])
-                strength += abs(av * bv)
-            results.append({"source": a, "target": b, "strength": float(strength / max(1, min(8, len(decoded)))), "sign": "mixed"})
+            start = {v["field_path"]: float(v["value"]) for v in frames[0]["values"]}
+            end = {v["field_path"]: float(v["value"]) for v in frames[-1]["values"]}
+            ai[s] = float(np.mean([start.get(p, 0.0) for p in paths]))
+            bi[s] = float(np.mean([end.get(p, 0.0) for p in paths]))
+        init_means[e] = ai
+        term_means[e] = bi
+
+    results: list[dict[str, Any]] = []
+    for a in entities:
+        if a not in init_means:
+            continue
+        x = init_means[a] - init_means[a].mean()
+        sx = float(np.linalg.norm(x))
+        for b in entities:
+            if a == b or b not in term_means:
+                continue
+            y = term_means[b] - term_means[b].mean()
+            sy = float(np.linalg.norm(y))
+            denom = sx * sy
+            corr = float(np.dot(x, y) / denom) if denom > 1e-9 else 0.0
+            sign = "positive" if corr > 0.05 else "negative" if corr < -0.05 else "neutral"
+            results.append({
+                "source": a,
+                "target": b,
+                "strength": abs(corr),
+                "sign": sign,
+                "correlation": corr,
+            })
     return sorted(results, key=lambda x: x["strength"], reverse=True)[:32]

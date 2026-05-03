@@ -31,6 +31,7 @@ vi.stubGlobal('fetch', vi.fn(async (url: string) => {
 
 test('renders workbench shell', async () => {
   render(<App />)
-  expect(await screen.findByText('Strategic World Modeling')).toBeInTheDocument()
-  expect(await screen.findByText('Chat')).toBeInTheDocument()
+  expect(await screen.findByText('swm')).toBeInTheDocument()
+  expect(await screen.findAllByText(/compile/i)).not.toHaveLength(0)
+  expect(await screen.findByText(/topology/)).toBeInTheDocument()
 })

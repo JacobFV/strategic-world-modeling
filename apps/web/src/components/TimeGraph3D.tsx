@@ -2,151 +2,271 @@ import { OrbitControls, Text } from '@react-three/drei'
 import { Canvas } from '@react-three/fiber'
 import { useMemo } from 'react'
 import * as THREE from 'three'
-import type { CompiledArtifact, RolloutBranch, SparseFieldFrame, TopologyEdge } from '../types'
+import {
+  buildGraph,
+  estimateDrift,
+  familyColor,
+  type BranchTrailSpec,
+  type EntityHaloSpec,
+  type GradientArrowSpec,
+  type GraphEdge,
+  type GraphNode,
+} from '../lib/graph'
+import type { Overlay, Selection } from '../lib/store'
+import type { CompiledArtifact, RolloutRun, SparseFieldFrame } from '../types'
 
 interface Props {
   artifact?: CompiledArtifact
   frames: SparseFieldFrame[]
-  branches?: RolloutBranch[]
+  rollout?: RolloutRun
+  overlays: Record<Overlay, boolean>
   timeCursor: number
-  onSelect: (obj: { kind: string; id: string; label?: string; data?: unknown }) => void
+  onTimeCursor: (t: number) => void
+  onSelect: (sel: Selection) => void
 }
 
-export function TimeGraph3D({ artifact, frames, branches = [], timeCursor, onSelect }: Props) {
-  const graph = useMemo(() => buildGraph(artifact, frames, branches), [artifact, frames, branches])
+export function TimeGraph3D({ artifact, frames, rollout, overlays, timeCursor, onTimeCursor, onSelect }: Props) {
+  const graph = useMemo(() => buildGraph(artifact, frames, rollout), [artifact, frames, rollout])
+  const horizon = Math.max(graph.horizon, 1)
   return (
     <div className="sceneWrap" data-testid="time-graph">
-      <Canvas camera={{ position: [0, -18, 14], fov: 48 }} dpr={[1, 1.75]}>
-        <color attach="background" args={['#07100f']} />
-        <ambientLight intensity={0.75} />
-        <directionalLight position={[6, -8, 10]} intensity={1.4} />
-        <gridHelper args={[28, 28, '#27524b', '#12302c']} position={[0, 0, timeCursor]} rotation={[Math.PI / 2, 0, 0]} />
-        {graph.edges.map((e) => (
-          <EdgeLine key={e.id} edge={e} activeT={timeCursor} onSelect={onSelect} />
+      <Canvas camera={{ position: [graph.bounds * 0.9, -graph.bounds * 1.4, horizon * 1.1], fov: 46 }} dpr={[1, 1.75]}>
+        <color attach="background" args={['#060606']} />
+        <ambientLight intensity={0.55} />
+        <directionalLight position={[8, -10, 14]} intensity={1.0} />
+        <hemisphereLight args={['#1a1a1a', '#000000', 0.4]} />
+
+        <gridHelper
+          args={[graph.bounds * 2.4, 24, '#1c1c1c', '#141414']}
+          position={[0, 0, timeCursor]}
+          rotation={[Math.PI / 2, 0, 0]}
+          onClick={(e) => {
+            e.stopPropagation()
+            const z = (e.point as THREE.Vector3).z
+            onTimeCursor(Math.max(0, Math.min(horizon - 1, Math.round(z))))
+          }}
+        />
+        <TimeAxis horizon={horizon} bounds={graph.bounds} />
+
+        {graph.entityHalos.map((h) => (
+          <EntityHalo key={h.id} halo={h} horizon={horizon} onSelect={onSelect} />
         ))}
-        {graph.trails.map((trail) => (
-          <Trail key={trail.id} points={trail.points} color={trail.color} opacity={trail.opacity} />
+
+        {overlays.topology && graph.edges.map((edge) => (
+          <TopologyEdgeBand key={edge.id} edge={edge} timeCursor={timeCursor} onSelect={onSelect} />
         ))}
+
         {graph.nodes.map((n) => (
-          <NodeGlyph key={n.id} node={n} activeT={timeCursor} onSelect={onSelect} />
+          <NodeTrajectory
+            key={n.id}
+            node={n}
+            timeCursor={timeCursor}
+            horizon={horizon}
+            showTendency={overlays.tendencies}
+            showCoverage={overlays.coverage}
+            onSelect={onSelect}
+          />
         ))}
-        <Text position={[-12, 8.5, timeCursor + 0.2]} fontSize={0.42} color="#9fd8c9" anchorX="left">
-          t={timeCursor}
+
+        {overlays.branches && graph.branchTrails.map((trail) => (
+          <BranchTrail key={trail.id} trail={trail} onSelect={onSelect} />
+        ))}
+
+        {overlays.gradients && graph.gradientArrows.map((g) => (
+          <GradientArrow key={g.id} arrow={g} timeCursor={timeCursor} />
+        ))}
+
+        <Text position={[-graph.bounds * 1.05, graph.bounds * 0.9, timeCursor + 0.25]} fontSize={0.32} color="#6e6e6c" anchorX="left">
+          t{String(timeCursor).padStart(2, '0')}
         </Text>
         <OrbitControls makeDefault enableDamping dampingFactor={0.08} />
       </Canvas>
-      <div className="sceneLegend">
-        <span><i className="dot topology" /> topology</span>
-        <span><i className="dot gradient" /> gradient</span>
-        <span><i className="dot ghost" /> ghost trail</span>
-      </div>
+      <SceneLegend stats={graph.stats} />
     </div>
   )
 }
 
-interface GraphNode {
-  id: string
-  label: string
-  entity: string
-  x: number
-  y: number
-  values: number[]
-}
+function NodeTrajectory({
+  node,
+  timeCursor,
+  horizon,
+  showTendency,
+  showCoverage,
+  onSelect,
+}: {
+  node: GraphNode
+  timeCursor: number
+  horizon: number
+  showTendency: boolean
+  showCoverage: boolean
+  onSelect: (sel: Selection) => void
+}) {
+  const trajectory = useMemo(() => {
+    const points: THREE.Vector3[] = []
+    for (let t = 0; t < horizon; t++) points.push(new THREE.Vector3(node.x, node.y, t))
+    const geom = new THREE.BufferGeometry().setFromPoints(points)
+    return new THREE.Line(geom, new THREE.LineBasicMaterial({ color: familyColor(node.family), transparent: true, opacity: 0.32 }))
+  }, [node, horizon])
 
-interface GraphEdge {
-  id: string
-  source: GraphNode
-  target: GraphNode
-  kind: string
-  label?: string
-  strength: number
-}
+  const value = node.values[Math.min(timeCursor, node.values.length - 1)] ?? 0
+  const observedNow = node.observed[Math.min(timeCursor, node.observed.length - 1)] ?? false
+  const color = familyColor(node.family)
+  const radius = 0.13 + Math.min(0.18, Math.abs(value) * 0.12)
+  const tendency = showTendency ? estimateDrift(node.values, timeCursor) : 0
 
-function buildGraph(artifact?: CompiledArtifact, frames: SparseFieldFrame[] = [], branches: RolloutBranch[] = []) {
-  const fields = artifact?.field_registry ?? []
-  const byEntity = new Map<string, number>()
-  for (const f of fields) byEntity.set(f.entity_id, byEntity.size)
-  const entityCount = Math.max(byEntity.size, 1)
-  const nodes: GraphNode[] = fields.slice(0, 72).map((f, i) => {
-    const ei = byEntity.get(f.entity_id) ?? 0
-    const angle = (ei / entityCount) * Math.PI * 2
-    const local = i % 9
-    const radius = 3.2 + local * 0.32
-    const values = frames.map((fr) => Number(fr.values.find((v) => v.field_path === f.path)?.value ?? 0))
-    return {
-      id: f.path,
-      label: f.label,
-      entity: f.entity_id,
-      x: Math.cos(angle) * radius + Math.cos(local) * 0.55,
-      y: Math.sin(angle) * radius + Math.sin(local) * 0.55,
-      values,
-    }
-  })
-  const nodeMap = new Map(nodes.map((n) => [n.id, n]))
-  const topo = artifact?.topology ?? []
-  const edges: GraphEdge[] = topo
-    .map((e: TopologyEdge) => {
-      const source = nodeMap.get(e.source)
-      const target = nodeMap.get(e.target)
-      if (!source || !target) return null
-      return { id: e.id, source, target, kind: e.kind, label: e.label, strength: e.confidence ?? 0.45 }
-    })
-    .filter(Boolean)
-    .slice(0, 120) as GraphEdge[]
-  const trails = branches.flatMap((b, i) =>
-    fields.slice(0, 12).map((f, j) => {
-      const base = nodeMap.get(f.path)
-      if (!base) return { id: '', points: [], color: '#fff', opacity: 0 }
-      return {
-        id: `${b.id}:${f.path}`,
-        color: ['#67e8f9', '#fbbf24', '#f472b6', '#a7f3d0', '#c4b5fd'][i % 5],
-        opacity: 0.12 + Math.min(0.35, b.probability * 0.4),
-        points: b.representative_frames.map((fr, t) => {
-          const v = Number(fr.values.find((x) => x.field_path === f.path)?.value ?? 0)
-          return new THREE.Vector3(base.x + v * 0.8 + i * 0.18, base.y + Math.sin(t + j) * 0.08, t)
-        }),
-      }
-    }),
-  ).filter((t) => t.id)
-  return { nodes, edges, trails }
-}
-
-function NodeGlyph({ node, activeT, onSelect }: { node: GraphNode; activeT: number; onSelect: Props['onSelect'] }) {
-  const value = node.values[Math.min(activeT, node.values.length - 1)] ?? 0
-  const z = activeT
-  const color = value >= 0 ? '#34d399' : '#fb7185'
   return (
-    <group position={[node.x + value * 0.55, node.y, z]}>
-      <mesh onClick={(e) => { e.stopPropagation(); onSelect({ kind: 'field', id: node.id, label: node.label, data: node }) }}>
-        <sphereGeometry args={[0.16 + Math.min(0.16, Math.abs(value) * 0.08), 18, 18]} />
-        <meshStandardMaterial color={color} emissive={color} emissiveIntensity={0.25} roughness={0.42} />
-      </mesh>
-      <Text position={[0.2, 0.12, 0]} fontSize={0.16} color="#d7fff5" anchorX="left" maxWidth={2.2}>
-        {node.label}
-      </Text>
+    <group>
+      <primitive object={trajectory} />
+      {node.values.map((v, t) => (
+        <mesh key={t} position={[node.x, node.y, t]}>
+          <sphereGeometry args={[0.05 + Math.min(0.06, Math.abs(v) * 0.05), 8, 8]} />
+          <meshBasicMaterial
+            color={v >= 0 ? '#c8d672' : '#d68a72'}
+            transparent
+            opacity={showCoverage ? (node.observed[t] ? 0.95 : 0.18) : 0.5}
+          />
+        </mesh>
+      ))}
+      <group position={[node.x, node.y, timeCursor]}>
+        <mesh
+          onClick={(e) => {
+            e.stopPropagation()
+            onSelect({ kind: 'field', id: node.id, label: node.label, data: node })
+          }}
+        >
+          <sphereGeometry args={[radius, 18, 18]} />
+          <meshStandardMaterial color={color} emissive={color} emissiveIntensity={observedNow ? 0.6 : 0.2} roughness={0.42} />
+        </mesh>
+        {showTendency && Math.abs(tendency) > 1e-3 && (
+          <mesh position={[0, 0, 0.35]} rotation={[tendency > 0 ? 0 : Math.PI, 0, 0]}>
+            <coneGeometry args={[0.08, 0.22, 10]} />
+            <meshBasicMaterial color={tendency > 0 ? '#c8d672' : '#d68a72'} />
+          </mesh>
+        )}
+        <Text position={[0.22, 0.14, 0]} fontSize={0.13} color="#a6a6a3" anchorX="left" maxWidth={2.4}>
+          {node.label}
+        </Text>
+      </group>
     </group>
   )
 }
 
-function EdgeLine({ edge, activeT, onSelect }: { edge: GraphEdge; activeT: number; onSelect: Props['onSelect'] }) {
+function TopologyEdgeBand({
+  edge,
+  timeCursor,
+  onSelect,
+}: {
+  edge: GraphEdge
+  timeCursor: number
+  onSelect: (sel: Selection) => void
+}) {
   const obj = useMemo(() => {
-    const points = [new THREE.Vector3(edge.source.x, edge.source.y, activeT), new THREE.Vector3(edge.target.x, edge.target.y, activeT)]
-    const geom = new THREE.BufferGeometry().setFromPoints(points)
-    const color = edge.kind === 'interaction' ? '#fbbf24' : '#5eead4'
-    return new THREE.Line(geom, new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.22 + edge.strength * 0.45 }))
-  }, [edge, activeT])
+    const start = new THREE.Vector3(edge.source.x, edge.source.y, timeCursor)
+    const end = new THREE.Vector3(edge.target.x, edge.target.y, timeCursor)
+    const geom = new THREE.BufferGeometry().setFromPoints([start, end])
+    const color = edge.sign === 'negative' ? '#d68a72' : edge.sign === 'positive' ? '#c8d672' : '#3f3f3d'
+    return new THREE.Line(geom, new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.18 + edge.strength * 0.45 }))
+  }, [edge, timeCursor])
   return (
-    <primitive object={obj} onClick={(e: { stopPropagation: () => void }) => { e.stopPropagation(); onSelect({ kind: 'edge', id: edge.id, label: edge.label ?? edge.id, data: edge }) }} />
+    <primitive
+      object={obj}
+      onClick={(e: { stopPropagation: () => void }) => {
+        e.stopPropagation()
+        onSelect({ kind: 'edge', id: edge.id, label: edge.label ?? edge.id, data: edge })
+      }}
+    />
   )
 }
 
-function Trail({ points, color, opacity }: { points: THREE.Vector3[]; color: string; opacity: number }) {
-  const obj = useMemo(() => {
-    const geom = new THREE.BufferGeometry().setFromPoints(points)
-    return new THREE.Line(geom, new THREE.LineBasicMaterial({ color, transparent: true, opacity }))
-  }, [points, color, opacity])
-  if (points.length < 2) return null
+function EntityHalo({
+  halo,
+  horizon,
+  onSelect,
+}: {
+  halo: EntityHaloSpec
+  horizon: number
+  onSelect: (sel: Selection) => void
+}) {
+  const ring = useMemo(() => {
+    const pts: THREE.Vector3[] = []
+    const segs = 36
+    for (let i = 0; i <= segs; i++) {
+      const a = (i / segs) * Math.PI * 2
+      pts.push(new THREE.Vector3(halo.cx + Math.cos(a) * halo.r, halo.cy + Math.sin(a) * halo.r, 0))
+    }
+    const geom = new THREE.BufferGeometry().setFromPoints(pts)
+    return new THREE.Line(geom, new THREE.LineBasicMaterial({ color: '#2a2a2a', transparent: true, opacity: 0.7 }))
+  }, [halo])
   return (
-    <primitive object={obj} />
+    <group>
+      <primitive object={ring} />
+      <Text
+        position={[halo.cx, halo.cy + halo.r + 0.35, 0]}
+        fontSize={0.2}
+        color="#8a8a87"
+        anchorX="center"
+        onClick={(e) => {
+          e.stopPropagation()
+          onSelect({ kind: 'entity', id: halo.id, label: halo.label, data: halo })
+        }}
+      >
+        {halo.label}
+      </Text>
+      <mesh position={[halo.cx, halo.cy, horizon - 0.5]} rotation={[Math.PI / 2, 0, 0]}>
+        <ringGeometry args={[halo.r * 0.98, halo.r * 1.0, 36]} />
+        <meshBasicMaterial color="#2a2a2a" transparent opacity={0.4} side={THREE.DoubleSide} />
+      </mesh>
+    </group>
+  )
+}
+
+function BranchTrail({ trail, onSelect }: { trail: BranchTrailSpec; onSelect: (sel: Selection) => void }) {
+  const obj = useMemo(() => {
+    if (trail.points.length < 2) return null
+    const geom = new THREE.BufferGeometry().setFromPoints(trail.points)
+    return new THREE.Line(geom, new THREE.LineBasicMaterial({ color: trail.color, transparent: true, opacity: 0.18 + trail.probability * 0.5 }))
+  }, [trail])
+  if (!obj) return null
+  return (
+    <primitive
+      object={obj}
+      onClick={(e: { stopPropagation: () => void }) => {
+        e.stopPropagation()
+        onSelect({ kind: 'branch', id: trail.id.split(':')[0], label: trail.label, data: trail.data })
+      }}
+    />
+  )
+}
+
+function GradientArrow({ arrow, timeCursor }: { arrow: GradientArrowSpec; timeCursor: number }) {
+  const obj = useMemo(() => {
+    const start = arrow.from.clone().setZ(timeCursor)
+    const end = arrow.to.clone().setZ(timeCursor)
+    const geom = new THREE.BufferGeometry().setFromPoints([start, end])
+    return new THREE.Line(geom, new THREE.LineBasicMaterial({ color: arrow.color, transparent: true, opacity: 0.4 + arrow.strength * 0.4 }))
+  }, [arrow, timeCursor])
+  return <primitive object={obj} />
+}
+
+function TimeAxis({ horizon, bounds }: { horizon: number; bounds: number }) {
+  const obj = useMemo(() => {
+    const pts = [new THREE.Vector3(-bounds, -bounds, 0), new THREE.Vector3(-bounds, -bounds, horizon)]
+    const geom = new THREE.BufferGeometry().setFromPoints(pts)
+    return new THREE.Line(geom, new THREE.LineBasicMaterial({ color: '#2a2a2a' }))
+  }, [horizon, bounds])
+  return <primitive object={obj} />
+}
+
+function SceneLegend({ stats }: { stats: { nodes: number; edges: number; branches: number; horizon: number } }) {
+  return (
+    <div className="sceneLegend">
+      <span>{stats.nodes} fields</span>
+      <span className="sep" />
+      <span>{stats.edges} edges</span>
+      <span className="sep" />
+      <span>{stats.branches} branches</span>
+      <span className="sep" />
+      <span>h{stats.horizon}</span>
+    </div>
   )
 }

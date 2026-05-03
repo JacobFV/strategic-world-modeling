@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
@@ -24,10 +25,18 @@ from .schemas import (
     WorldModelCreate,
     WorldSchemaSpec,
 )
+from .presets import Preset, all_presets
 from .seed import blank_schema
 
 
-app = FastAPI(title="Strategic World Modeling API")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    ensure_presets()
+    yield
+
+
+app = FastAPI(title="Strategic World Modeling API", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -36,17 +45,54 @@ app.add_middleware(
 )
 
 
-@app.on_event("startup")
-def startup() -> None:
-    init_db()
-    ensure_initial_model()
-
-
-def ensure_initial_model() -> None:
+def ensure_presets() -> dict[str, Any]:
     with connect() as db:
-        if db.execute("SELECT COUNT(*) FROM world_models").fetchone()[0]:
-            return
-    create_world_model(WorldModelCreate(name="Untitled Dynamic World", description="Start here and let the agent/GUI generate the ontology."))
+        existing = {row["name"] for row in db.execute("SELECT name FROM world_models").fetchall()}
+    seeded: list[str] = []
+    for preset in all_presets():
+        if preset.name in existing:
+            continue
+        _seed_preset(preset)
+        seeded.append(preset.name)
+    return {"seeded": seeded, "skipped": sorted(existing & {p.name for p in all_presets()})}
+
+
+def _seed_preset(preset: Preset) -> None:
+    wm = create_world_model(WorldModelCreate(name=preset.name, description=preset.description, schema_spec=preset.schema))
+    model_id = wm["id"]
+    try:
+        compile_model(model_id)
+    except Exception as exc:  # surface as event for visibility, don't crash startup
+        with connect() as db:
+            db.execute(
+                "UPDATE world_models SET compile_status=?, updated_at=? WHERE id=?",
+                (f"compile_failed: {exc}", now_ms(), model_id),
+            )
+    for ex in preset.examples:
+        create_example(model_id, ex)
+    for inst in preset.instances:
+        create_instance(WorldInstanceCreate(world_model_id=model_id, name=inst.name, initial_condition=inst.frames))
+
+
+@app.post("/api/admin/seed-presets")
+def reseed_presets() -> dict[str, Any]:
+    return ensure_presets()
+
+
+@app.get("/api/admin/presets")
+def list_preset_catalog() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": p.name,
+            "description": p.description,
+            "classes": len(p.schema.classes),
+            "entities": len(p.schema.entities),
+            "interactions": len(p.schema.interactions),
+            "examples": len(p.examples),
+            "instances": len(p.instances),
+        }
+        for p in all_presets()
+    ]
 
 
 @app.get("/api/health")

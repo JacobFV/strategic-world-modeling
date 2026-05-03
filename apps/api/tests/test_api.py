@@ -1,6 +1,7 @@
 from fastapi.testclient import TestClient
 
 from swm_api.main import app
+from swm_api.presets import all_presets
 
 
 def test_health_and_bootstrap():
@@ -8,6 +9,30 @@ def test_health_and_bootstrap():
         assert client.get("/api/health").json()["ok"] is True
         models = client.get("/api/world-models").json()
         assert models
+        names = {m["name"] for m in models}
+        for preset in all_presets():
+            assert preset.name in names, f"missing preset {preset.name}"
+
+
+def test_preset_catalog_endpoint():
+    with TestClient(app) as client:
+        catalog = client.get("/api/admin/presets").json()
+        assert len(catalog) == len(all_presets())
+        for entry in catalog:
+            assert entry["entities"] >= 2
+            assert entry["interactions"] >= 1
+            assert entry["examples"] >= 1
+            assert entry["instances"] >= 1
+
+
+def test_preset_compiles_and_has_instances():
+    with TestClient(app) as client:
+        models = client.get("/api/world-models").json()
+        for m in models[:3]:
+            full = client.get(f"/api/world-models/{m['id']}").json()
+            assert full["compile_status"] in {"compiled", "dirty"}
+            instances = client.get(f"/api/world-instances?world_model_id={m['id']}").json()
+            assert instances, f"no instances for {m['name']}"
 
 
 def test_compile_example_instance_contract():
