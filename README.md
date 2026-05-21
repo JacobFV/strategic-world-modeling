@@ -1,5 +1,10 @@
 # Strategic World Modeling
 
+<p align="center">
+  <strong>Attention:</strong> active follow-on work has moved to
+  <a href="https://github.com/JacobFV/phys-0">JacobFV/phys-0</a>.
+</p>
+
 An interactive workbench for modeling markets, businesses, states, institutions,
 and other strategic systems as typed causal worlds.
 
